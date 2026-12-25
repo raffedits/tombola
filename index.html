@@ -3,7 +3,81 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>Tombola online</title>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<script>
+/* rete: tre server pubblici usati insieme, messaggi cifrati. Stessi comandi di PeerJS */
+const BROKERS=['wss://broker.emqx.io:8084/mqtt','wss://broker.hivemq.com:8884/mqtt','wss://test.mosquitto.org:8081/mqtt'];
+const TE=new TextEncoder(),TD=new TextDecoder(),T='tombola26s/';
+/* dal codice della stanza ricava la chiave e il nome segreto del canale */
+async function segreti(stanza){
+ const base=await crypto.subtle.importKey('raw',TE.encode(stanza),'PBKDF2',false,['deriveBits']);
+ const b=new Uint8Array(await crypto.subtle.deriveBits({name:'PBKDF2',hash:'SHA-256',salt:TE.encode('tombola-natale'),iterations:200000},base,384));
+ return{key:await crypto.subtle.importKey('raw',b.slice(0,32),'AES-GCM',false,['encrypt','decrypt']),canale:[...b.slice(32)].map(x=>x.toString(16).padStart(2,'0')).join('')}}
+class Canale{
+ constructor(){this.h={}}
+ on(e,f){this.h[e]=f}
+ emit(e,a){this.h[e]?.(a)}
+}
+class Conn extends Canale{
+ constructor(p,peer){super();this.p=p;this.peer=peer;this.open=false;this.visto=Date.now();this.ultimo=0}
+ send(d){this.p.pub(this.peer,{t:'d',d})}
+ close(){if(this.chiuso)return;this.chiuso=true;this.open=false;clearInterval(this.ck);clearInterval(this.ciao);clearTimeout(this.no);this.p.pub(this.peer,{t:'bye'});delete this.p.cs[this.peer]}
+ fine(){if(this.chiuso)return;this.close();this.emit('close')}
+}
+class Peer extends Canale{
+ constructor(id){
+  super();this.host=!!id;this.id=id||'g'+Math.random().toString(36).slice(2,12);this.cs={};this.disconnected=false;this.destroyed=false;
+  this.n=Date.now();this.visti=new Set();this.coda=Promise.resolve();this.entrata=Promise.resolve();this.ms=[];
+  this.avvia();
+ }
+ async avvia(){
+  let pronto=false;
+  const no=setTimeout(()=>{if(!pronto&&!this.destroyed)this.emit('error',{type:'network'})},15000);
+  if(this.host){this.s=await segreti(this.id);this.mio=this.s.canale}else this.mio=this.id;
+  if(this.destroyed)return;
+  this.ms=BROKERS.map(url=>{
+   const m=mqtt.connect(url,{reconnectPeriod:2000,connectTimeout:8000});
+   m.on('error',()=>{});
+   m.on('connect',()=>m.subscribe(T+this.mio,{qos:1},err=>{if(err||pronto||this.destroyed)return;pronto=true;clearTimeout(no);this.emit('open',this.id)}));
+   m.on('message',(t,b)=>{this.entrata=this.entrata.then(()=>this.apri(b)).catch(()=>{})});
+   return m});
+ }
+ pub(a,x){
+  const msg={...x,f:this.id,n:++this.n},dove=T+(this.host?a:this.s.canale);
+  this.coda=this.coda.then(async()=>{
+   const iv=crypto.getRandomValues(new Uint8Array(12)),c=new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM',iv},this.s.key,TE.encode(JSON.stringify(msg))));
+   const out=new Uint8Array(12+c.length);out.set(iv);out.set(c,12);
+   const vivi=this.ms.filter(m=>m.connected);
+   for(const m of vivi.length?vivi:this.ms)m.publish(dove,typeof Buffer=='function'?Buffer.from(out):out,{qos:1})}).catch(()=>{});
+ }
+ async apri(b){
+  if(!this.s)return;
+  const x=JSON.parse(TD.decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:b.slice(0,12)},this.s.key,b.slice(12))));
+  /* lo stesso messaggio arriva da più server: si usa una volta sola */
+  const k=x.f+':'+x.n;if(this.visti.has(k))return;this.visti.add(k);if(this.visti.size>3000)this.visti.delete(this.visti.values().next().value);
+  this.ricevi(x);
+ }
+ ricevi(x){
+  let c=this.cs[x.f];
+  if(x.t=='hi'&&this.host){if(!c){c=this.cs[x.f]=new Conn(this,x.f);c.open=true;this.emit('connection',c)}this.pub(x.f,{t:'ok'});return}
+  if(!c)return;c.visto=Date.now();
+  if(x.t=='ok'){if(c.open)return;c.open=true;clearInterval(c.ciao);clearTimeout(c.no);c.emit('open');
+   let prima=Date.now();c.ck=setInterval(()=>{const ora=Date.now();if(ora-prima>9000)c.visto=ora;prima=ora;if(ora-c.visto>45000)c.fine()},3000)}
+  else if(x.t=='d'){if(this.host&&x.d?.a=='ping')this.pub(x.f,{t:'po'});
+   /* uno stato vecchio arrivato in ritardo non deve sostituire quello nuovo */
+   if(!this.host){if(x.n<c.ultimo)return;c.ultimo=x.n}
+   c.emit('data',x.d)}
+  else if(x.t=='bye')c.fine();
+ }
+ connect(id){
+  const c=this.cs[id]=new Conn(this,id);
+  segreti(id).then(s=>{if(c.chiuso)return;this.s=s;const ciao=()=>this.pub(id,{t:'hi'});ciao();c.ciao=setInterval(ciao,2000);
+   c.no=setTimeout(()=>{if(!c.open){c.close();this.emit('error',{type:'peer-unavailable'})}},12000)});
+  return c}
+ reconnect(){}
+ destroy(){if(this.destroyed)return;this.destroyed=true;Object.values(this.cs).forEach(c=>c.close());this.coda.then(()=>this.ms.forEach(m=>m.end()))}
+}
+</script>
 <link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@500;700;800&family=Mountains+of+Christmas:wght@700&display=swap" rel="stylesheet">
 <style>
 :root{--bg:#0f3b2e;--s:#f4fbf4;--s2:#dfeee3;--t:#10231a;--p:#b3261e;--g:#f2b93b}
@@ -229,14 +303,14 @@ const sectors=()=>[0,1,2,3,4,5].map(s=>[0,1,2].map(r=>[1,2,3,4,5].map(k=>(s>>1)*
 /* ---- rete ---- */
 function connect(isHost){
  const name=form.name.trim();if(!name)return toast('Scrivi il tuo nome');
- if(!window.Peer)return toast('Connessione non disponibile: controlla internet');
+ if(!window.mqtt)return toast('Connessione non disponibile: controlla internet');
  if(!isHost&&!/^\d{6}$/.test(form.code))return toast('Il codice ha 6 cifre');
  if(peer)peer.destroy();
  host=isHost;code=isHost?String(100000+Math.random()*9e5|0):form.code;
  peer=isHost?new Peer('tmbl26-'+code):new Peer();
- peer.on('error',e=>{if(e.type=='unavailable-id')return connect(true);toast(e.type=='peer-unavailable'?'Stanza non trovata':'Errore di connessione, riprova')});
+ peer.on('error',e=>{if(e.type=='unavailable-id'){if(S)return;return connect(true)}toast(e.type=='peer-unavailable'?'Stanza non trovata':'Errore di connessione, riprova')});
  peer.on('open',id=>{
-  if(isHost){me='host';S={ph:'lobby',game:1,players:{},drawn:[],stage:0};handle(me,{a:'join',n:name});return}
+  if(isHost){if(S)return;me='host';S={ph:'lobby',game:1,players:{},drawn:[],stage:0};handle(me,{a:'join',n:name});return}
   me=id;conn=peer.connect('tmbl26-'+code,{reliable:true});
   conn.on('open',()=>conn.send({a:'join',n:name}));
   conn.on('data',d=>{if(!S&&d.left)leftK=d.left.k;S=d;render()});
@@ -251,6 +325,7 @@ function connect(isHost){
 let tick=Date.now(),leftK=0;
 setInterval(()=>{
  const now=Date.now(),slept=now-tick>9000;tick=now;
+ if(host&&S&&peer?.disconnected&&!peer.destroyed)peer.reconnect();
  if(!host){if(conn?.open)conn.send({a:'ping'});return}
  for(const[id,c]of Object.entries(conns)){if(slept)c.seen=now;else if(now-c.seen>20000){delete conns[id];c.close();leave(id)}}
 },3000);
